@@ -1,0 +1,20 @@
+services:
+  phantun-client:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: phantun-client
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    sysctls:
+      - net.ipv4.ip_forward=1
+    ports:
+      - "${LOCAL_UDP_PORT:-51820}:51820/udp"
+    environment:
+      - PHANTUN_LOCAL=0.0.0.0:51820
+      - PHANTUN_REMOTE=${PHANTUN_REMOTE:?请在 .env 中填写海外 VPS 的 IP:TCP端口}
+      - PHANTUN_IPV4_ONLY=${PHANTUN_IPV4_ONLY:-1}
+      - RUST_LOG=${RUST_LOG:-info}
