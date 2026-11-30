@@ -7,7 +7,7 @@
 
 set -euo pipefail
 
-SCRIPT_VERSION="1.0.0"
+SCRIPT_VERSION="1.1.0"
 REPO_SLUG="${WG_TCP_REPO:-forbluehourlight/WireGuard-TCP}"
 PHANTUN_FALLBACK_VERSION="v0.8.1"
 
@@ -146,55 +146,61 @@ detect_pkg_manager() {
 }
 
 install_dependencies() {
-    local mode="$1" # server | client
+    local mode="$1" # wg | server | client
     local pm
     pm="$(detect_pkg_manager)"
     log_info "正在检查并安装系统依赖 (包管理器: ${pm})..."
+
+    local need_wg=0 need_unzip=0
+    case "$mode" in
+        wg)     need_wg=1; need_unzip=0 ;;
+        server) need_wg=1; need_unzip=1 ;;
+        client) need_wg=0; need_unzip=1 ;;
+    esac
 
     case "$pm" in
         apt)
             export DEBIAN_FRONTEND=noninteractive
             apt-get update -qq
-            if [[ "$mode" == "server" ]]; then
-                apt-get install -y -qq wireguard-tools iptables iproute2 curl unzip ca-certificates
-                apt-get install -y -qq qrencode >/dev/null 2>&1 || true
-            else
-                apt-get install -y -qq iptables iproute2 curl unzip ca-certificates
-            fi
+            local pkgs=(iptables iproute2 curl ca-certificates)
+            [[ "$need_wg" -eq 1 ]] && pkgs+=(wireguard-tools)
+            [[ "$need_unzip" -eq 1 ]] && pkgs+=(unzip)
+            apt-get install -y -qq "${pkgs[@]}"
+            [[ "$need_wg" -eq 1 ]] && (apt-get install -y -qq qrencode >/dev/null 2>&1 || true)
             ;;
         dnf)
-            if [[ "$mode" == "server" ]]; then
-                dnf install -y -q wireguard-tools iptables iproute curl unzip ca-certificates
-                dnf install -y -q qrencode >/dev/null 2>&1 || true
-            else
-                dnf install -y -q iptables iproute curl unzip ca-certificates
-            fi
+            local pkgs=(iptables iproute curl ca-certificates)
+            [[ "$need_wg" -eq 1 ]] && pkgs+=(wireguard-tools)
+            [[ "$need_unzip" -eq 1 ]] && pkgs+=(unzip)
+            dnf install -y -q "${pkgs[@]}"
+            [[ "$need_wg" -eq 1 ]] && (dnf install -y -q qrencode >/dev/null 2>&1 || true)
             ;;
         yum)
-            if [[ "$mode" == "server" ]]; then
-                yum install -y -q epel-release >/dev/null 2>&1 || true
-                yum install -y -q wireguard-tools iptables iproute curl unzip ca-certificates
-                yum install -y -q qrencode >/dev/null 2>&1 || true
-            else
-                yum install -y -q iptables iproute curl unzip ca-certificates
-            fi
+            [[ "$need_wg" -eq 1 ]] && (yum install -y -q epel-release >/dev/null 2>&1 || true)
+            local pkgs=(iptables iproute curl ca-certificates)
+            [[ "$need_wg" -eq 1 ]] && pkgs+=(wireguard-tools)
+            [[ "$need_unzip" -eq 1 ]] && pkgs+=(unzip)
+            yum install -y -q "${pkgs[@]}"
+            [[ "$need_wg" -eq 1 ]] && (yum install -y -q qrencode >/dev/null 2>&1 || true)
             ;;
         pacman)
-            if [[ "$mode" == "server" ]]; then
-                pacman -Sy --noconfirm --needed wireguard-tools iptables iproute2 curl unzip ca-certificates qrencode
-            else
-                pacman -Sy --noconfirm --needed iptables iproute2 curl unzip ca-certificates
-            fi
+            local pkgs=(iptables iproute2 curl ca-certificates)
+            [[ "$need_wg" -eq 1 ]] && pkgs+=(wireguard-tools qrencode)
+            [[ "$need_unzip" -eq 1 ]] && pkgs+=(unzip)
+            pacman -Sy --noconfirm --needed "${pkgs[@]}"
             ;;
         *)
-            log_warn "未能识别的包管理器，跳过自动安装依赖，请确保已安装: curl unzip iptables iproute2 $([[ "$mode" == "server" ]] && echo wireguard-tools)"
+            log_warn "未能识别的包管理器，跳过自动安装依赖，请确保已安装: curl iptables iproute2 $([[ "$need_unzip" -eq 1 ]] && echo unzip) $([[ "$need_wg" -eq 1 ]] && echo wireguard-tools)"
             ;;
     esac
 
-    for bin in curl unzip iptables ip; do
+    for bin in curl iptables ip; do
         command -v "$bin" >/dev/null 2>&1 || die "缺少必需命令: ${bin}"
     done
-    if [[ "$mode" == "server" ]]; then
+    if [[ "$need_unzip" -eq 1 ]]; then
+        command -v unzip >/dev/null 2>&1 || die "缺少必需命令: unzip"
+    fi
+    if [[ "$need_wg" -eq 1 ]]; then
         command -v wg >/dev/null 2>&1 || die "缺少必需命令: wg (wireguard-tools)"
         command -v wg-quick >/dev/null 2>&1 || die "缺少必需命令: wg-quick (wireguard-tools)"
     fi
@@ -258,6 +264,53 @@ validate_port() {
 validate_mtu() {
     local mtu="$1"
     [[ "$mtu" =~ ^[0-9]+$ ]] && (( mtu >= 1280 && mtu <= 1428 ))
+}
+
+validate_mtu_direct() {
+    local mtu="$1"
+    [[ "$mtu" =~ ^[0-9]+$ ]] && (( mtu >= 1280 && mtu <= 1440 ))
+}
+
+validate_keepalive() {
+    local ka="$1"
+    [[ "$ka" =~ ^[0-9]+$ ]] && (( ka >= 0 && ka <= 65535 ))
+}
+
+normalize_subnet_v4() {
+    local raw="$1"
+    # Allow formats like 10.66.66, 10.66.66.0, 10.66.66.0/24
+    raw="${raw%/24}"
+    raw="${raw%.0}"
+    if [[ "$raw" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
+        local a="${BASH_REMATCH[1]}" b="${BASH_REMATCH[2]}" c="${BASH_REMATCH[3]}"
+        if (( a >= 1 && a <= 254 && b >= 0 && b <= 255 && c >= 0 && c <= 255 )); then
+            echo "${a}.${b}.${c}"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+format_host_port() {
+    local host="$1" port="$2"
+    if [[ "$host" == *:* && "$host" != \[*\] ]]; then
+        echo "[${host}]:${port}"
+    else
+        echo "${host}:${port}"
+    fi
+}
+
+pick_random_free_udp_port() {
+    local tries=0 candidate
+    while (( tries < 30 )); do
+        candidate=$(( 20000 + (RANDOM % 40000) ))
+        if ! check_port_in_use udp "$candidate"; then
+            echo "$candidate"
+            return 0
+        fi
+        tries=$((tries + 1))
+    done
+    echo "51820"
 }
 
 validate_peer_name() {
@@ -392,10 +445,10 @@ EOF
 # ------------------------------------------------------------------------------
 # Firewall Helper Scripts Generation
 # ------------------------------------------------------------------------------
-write_server_firewall_scripts() {
+write_wg_firewall_script() {
     mkdir -p "$LIB_DIR"
 
-    # 1. WireGuard NAT & FORWARD & MSS Clamping
+    # WireGuard NAT & FORWARD & MSS Clamping (+ UDP INPUT for direct mode)
     cat > "${LIB_DIR}/firewall-wg.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -412,6 +465,9 @@ ipt6_del() { local t="$1"; shift; while ip6tables -t "$t" -C "$@" 2>/dev/null; d
 
 case "$ACTION" in
     up)
+        if [[ "${SERVER_MODE:-phantun}" == "direct" ]]; then
+            ipt_ins filter INPUT -p udp --dport "$WG_PORT" -j ACCEPT
+        fi
         ipt_ins filter FORWARD -i "$WG_IF" -j ACCEPT
         ipt_ins filter FORWARD -o "$WG_IF" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
         ipt_add nat POSTROUTING -s "${WG_SUBNET_V4}.0/24" -o "$WAN_IF" -j MASQUERADE
@@ -419,6 +475,9 @@ case "$ACTION" in
         ipt_add mangle FORWARD -o "$WG_IF" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 
         if [[ "${ENABLE_IPV6:-0}" -eq 1 && -n "${WAN_IF6:-}" ]] && command -v ip6tables >/dev/null 2>&1; then
+            if [[ "${SERVER_MODE:-phantun}" == "direct" ]]; then
+                ipt6_ins filter INPUT -p udp --dport "$WG_PORT" -j ACCEPT
+            fi
             ipt6_ins filter FORWARD -i "$WG_IF" -j ACCEPT
             ipt6_ins filter FORWARD -o "$WG_IF" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
             ipt6_add nat POSTROUTING -s "${WG_SUBNET_V6}::/64" -o "$WAN_IF6" -j MASQUERADE
@@ -427,6 +486,9 @@ case "$ACTION" in
         fi
         ;;
     down)
+        if [[ "${SERVER_MODE:-phantun}" == "direct" ]]; then
+            ipt_del filter INPUT -p udp --dport "$WG_PORT" -j ACCEPT
+        fi
         ipt_del filter FORWARD -i "$WG_IF" -j ACCEPT
         ipt_del filter FORWARD -o "$WG_IF" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
         ipt_del nat POSTROUTING -s "${WG_SUBNET_V4}.0/24" -o "$WAN_IF" -j MASQUERADE
@@ -434,6 +496,9 @@ case "$ACTION" in
         ipt_del mangle FORWARD -o "$WG_IF" -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu
 
         if [[ "${ENABLE_IPV6:-0}" -eq 1 && -n "${WAN_IF6:-}" ]] && command -v ip6tables >/dev/null 2>&1; then
+            if [[ "${SERVER_MODE:-phantun}" == "direct" ]]; then
+                ipt6_del filter INPUT -p udp --dport "$WG_PORT" -j ACCEPT
+            fi
             ipt6_del filter FORWARD -i "$WG_IF" -j ACCEPT
             ipt6_del filter FORWARD -o "$WG_IF" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
             ipt6_del nat POSTROUTING -s "${WG_SUBNET_V6}::/64" -o "$WAN_IF6" -j MASQUERADE
@@ -444,8 +509,12 @@ case "$ACTION" in
 esac
 EOF
     chmod 0755 "${LIB_DIR}/firewall-wg.sh"
+}
 
-    # 2. Phantun Server DNAT & FORWARD
+write_server_firewall_scripts() {
+    write_wg_firewall_script
+
+    # Phantun Server DNAT & FORWARD
     cat > "${LIB_DIR}/firewall-server.sh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -545,7 +614,7 @@ allocate_next_peer_octet() {
     # Find lowest unused octet in 2..254
     local used_octets=""
     if [[ -d "$CLIENTS_DIR" ]]; then
-        used_octets="$(grep -h '^PEER_OCTET=' "${CLIENTS_DIR}"/*/peer.env 2>/dev/null | cut -d= -f2 || true)"
+        used_octets="$(grep -h '^PEER_OCTET=' "${CLIENTS_DIR}"/*/peer.env 2>/dev/null | cut -d= -f2 | tr -d '"' || true)"
     fi
     local i
     for ((i = 2; i <= 254; i++)); do
@@ -568,7 +637,24 @@ render_peer_configs() {
     # shellcheck disable=SC1090
     source "${peer_dir}/peer.env"
 
-    local endpoint="${endpoint_override:-${SURGE_ENDPOINT_HINT:-<PHANTUN_CLIENT_IP>:51820}}"
+    local mode="${SERVER_MODE:-phantun}"
+    local dns="${WG_DNS:-1.1.1.1, 8.8.8.8}"
+    local keepalive="${WG_KEEPALIVE:-25}"
+    local default_ep proxy_name section_name header_tip
+
+    if [[ "$mode" == "direct" ]]; then
+        default_ep="$(format_host_port "${PUBLIC_IP}" "${WG_PORT}")"
+        proxy_name="WG-${peer_name}"
+        section_name="wg-${peer_name}"
+        header_tip="# 普通 WireGuard 直连节点：直接粘贴进 Surge 配置即可使用"
+    else
+        default_ep="${SURGE_ENDPOINT_HINT:-<PHANTUN_CLIENT_IP>:51820}"
+        proxy_name="WG-TCP-${peer_name}"
+        section_name="wg-tcp-${peer_name}"
+        header_tip="# 请确保 endpoint 指向运行 phantun_client 的地址（软路由/中转机/Docker）"
+    fi
+
+    local endpoint="${endpoint_override:-${default_ep}}"
     local allowed_ips="0.0.0.0/0"
     local self_ip_v6_line=""
     local wg_addr_line="${PEER_IPV4}/32"
@@ -579,23 +665,31 @@ render_peer_configs() {
         wg_addr_line="${PEER_IPV4}/32, ${PEER_IPV6}/128"
     fi
 
+    local surge_peer_opts="public-key = ${SERVER_PUBLIC_KEY}, allowed-ips = \"${allowed_ips}\", endpoint = ${endpoint}"
+    if [[ "${keepalive}" -gt 0 ]]; then
+        surge_peer_opts="${surge_peer_opts}, keepalive = ${keepalive}"
+    fi
+    if [[ -n "${PEER_PSK:-}" ]]; then
+        surge_peer_opts="${surge_peer_opts}, preshared-key = ${PEER_PSK}"
+    fi
+
     # 1. Surge configuration snippet
     {
         echo "# ============================================================"
         echo "# Surge 配置 (客户端: ${peer_name})"
-        echo "# 请确保 endpoint 指向运行 phantun_client 的地址（软路由/中转机/Docker）"
+        echo "${header_tip}"
         echo "# ============================================================"
         echo ""
         echo "[Proxy]"
-        echo "WG-TCP-${peer_name} = wireguard, section-name = wg-tcp-${peer_name}"
+        echo "${proxy_name} = wireguard, section-name = ${section_name}"
         echo ""
-        echo "[WireGuard wg-tcp-${peer_name}]"
+        echo "[WireGuard ${section_name}]"
         echo "private-key = ${PEER_PRIVATE_KEY}"
         echo "self-ip = ${PEER_IPV4}"
         [[ -n "$self_ip_v6_line" ]] && echo "$self_ip_v6_line"
-        echo "dns-server = 1.1.1.1, 8.8.8.8"
+        echo "dns-server = ${dns}"
         echo "mtu = ${WG_MTU}"
-        echo "peer = (public-key = ${SERVER_PUBLIC_KEY}, allowed-ips = \"${allowed_ips}\", endpoint = ${endpoint}, keepalive = 25, preshared-key = ${PEER_PSK})"
+        echo "peer = (${surge_peer_opts})"
     } > "${peer_dir}/surge.conf"
     chmod 0600 "${peer_dir}/surge.conf"
 
@@ -604,15 +698,15 @@ render_peer_configs() {
         echo "[Interface]"
         echo "PrivateKey = ${PEER_PRIVATE_KEY}"
         echo "Address = ${wg_addr_line}"
-        echo "DNS = 1.1.1.1, 8.8.8.8"
+        echo "DNS = ${dns}"
         echo "MTU = ${WG_MTU}"
         echo ""
         echo "[Peer]"
         echo "PublicKey = ${SERVER_PUBLIC_KEY}"
-        echo "PresharedKey = ${PEER_PSK}"
+        [[ -n "${PEER_PSK:-}" ]] && echo "PresharedKey = ${PEER_PSK}"
         echo "AllowedIPs = ${allowed_ips}"
         echo "Endpoint = ${endpoint}"
-        echo "PersistentKeepalive = 25"
+        [[ "${keepalive}" -gt 0 ]] && echo "PersistentKeepalive = ${keepalive}"
     } > "${peer_dir}/wg.conf"
     chmod 0600 "${peer_dir}/wg.conf"
 }
@@ -651,10 +745,12 @@ cmd_add_peer() {
     fi
 
     umask 077
-    local peer_priv peer_pub peer_psk
+    local peer_priv peer_pub peer_psk=""
     peer_priv="$(wg genkey)"
     peer_pub="$(printf '%s' "$peer_priv" | wg pubkey)"
-    peer_psk="$(wg genpsk)"
+    if [[ "${USE_PSK:-1}" -eq 1 ]]; then
+        peer_psk="$(wg genpsk)"
+    fi
 
     mkdir -p "$peer_dir"
     cat > "${peer_dir}/peer.env" <<EOF
@@ -669,15 +765,15 @@ EOF
     chmod 0600 "${peer_dir}/peer.env"
 
     # Append peer block to wg0.conf
-    cat >> "${WG_CONF_DIR}/${WG_IF}.conf" <<EOF
-
-# BEGIN_PEER ${peer_name}
-[Peer]
-PublicKey = ${peer_pub}
-PresharedKey = ${peer_psk}
-AllowedIPs = ${allowed_peer}
-# END_PEER ${peer_name}
-EOF
+    {
+        echo ""
+        echo "# BEGIN_PEER ${peer_name}"
+        echo "[Peer]"
+        echo "PublicKey = ${peer_pub}"
+        [[ -n "$peer_psk" ]] && echo "PresharedKey = ${peer_psk}"
+        echo "AllowedIPs = ${allowed_peer}"
+        echo "# END_PEER ${peer_name}"
+    } >> "${WG_CONF_DIR}/${WG_IF}.conf"
 
     sync_wireguard_live
     render_peer_configs "$peer_name"
@@ -773,8 +869,13 @@ cmd_show_surge() {
     echo -e "${YELLOW}配置文件已保存:${NC}"
     echo "  Surge 配置:     ${CLIENTS_DIR}/${peer_name}/surge.conf"
     echo "  标准 WG 配置:   ${CLIENTS_DIR}/${peer_name}/wg.conf"
-    echo -e "${YELLOW}提示:${NC} 如需替换 endpoint 立即重生成，请运行："
-    echo "  wg-tcp show-surge ${peer_name} <你的中转机或软路由IP>:51820"
+    if [[ "${SERVER_MODE:-phantun}" == "direct" ]]; then
+        echo -e "${YELLOW}提示:${NC} 如需改用域名或其他 IP 重生成配置，请运行："
+        echo "  wg-tcp show-surge ${peer_name} <你的域名或IP>:${WG_PORT}"
+    else
+        echo -e "${YELLOW}提示:${NC} 如需替换 endpoint 立即重生成，请运行："
+        echo "  wg-tcp show-surge ${peer_name} <你的中转机或软路由IP>:51820"
+    fi
     echo ""
 
     if command -v qrencode >/dev/null 2>&1 && [[ -t 1 ]]; then
@@ -782,6 +883,281 @@ cmd_show_surge() {
             qrencode -t ansiutf8 < "${CLIENTS_DIR}/${peer_name}/wg.conf"
         fi
     fi
+}
+
+# ------------------------------------------------------------------------------
+# Mode 0: Deploy Standard Direct WireGuard Server (One-Click or Step-by-Step)
+# ------------------------------------------------------------------------------
+cmd_deploy_wg() {
+    require_root
+    require_linux_systemd
+
+    local wg_port="" mtu="" enable_ipv6="" peer_name="" public_ip="" subnet_input="" dns_input="" use_psk="" keepalive=""
+    local prev_assume_yes="$ASSUME_YES"
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --wg-port|--port|-p) wg_port="$2"; shift 2 ;;
+            --mtu)               mtu="$2"; shift 2 ;;
+            --subnet)            subnet_input="$2"; shift 2 ;;
+            --dns)               dns_input="$2"; shift 2 ;;
+            --ipv6)              enable_ipv6="1"; shift ;;
+            --no-ipv6)           enable_ipv6="0"; shift ;;
+            --psk)               use_psk="1"; shift ;;
+            --no-psk)            use_psk="0"; shift ;;
+            --keepalive)         keepalive="$2"; shift 2 ;;
+            --peer)              peer_name="$2"; shift 2 ;;
+            --public-ip)         public_ip="$2"; shift 2 ;;
+            --yes|-y|--quick)    ASSUME_YES=1; shift ;;
+            *)                   die "未知参数: $1" ;;
+        esac
+    done
+
+    echo -e "${BOLD}${CYAN}============================================================${NC}"
+    if [[ "$ASSUME_YES" -eq 1 ]]; then
+        echo -e "${BOLD}${CYAN}  部署模式：普通 WireGuard 直连节点（一键极速模式）${NC}"
+    else
+        echo -e "${BOLD}${CYAN}  部署模式：普通 WireGuard 直连节点（逐步自定义配置）${NC}"
+    fi
+    echo -e "${BOLD}${CYAN}============================================================${NC}"
+
+    if [[ -f "$SERVER_ENV" ]]; then
+        if [[ "$ASSUME_YES" -eq 1 ]]; then
+            log_warn "检测到本机已部署过服务端，非交互模式下将自动覆盖现有配置..."
+        elif ! prompt_yes_no "检测到本机已部署过服务端，继续将覆盖现有配置并重建密钥，确认覆盖？" "n"; then
+            ASSUME_YES="$prev_assume_yes"
+            log_info "已取消。"
+            return 0
+        fi
+        # Cleanly stop any previous services (including Phantun if switching from Phantun to direct WG)
+        if systemctl is-active --quiet phantun-server 2>/dev/null || [[ -f /etc/systemd/system/phantun-server.service ]]; then
+            systemctl disable --now phantun-server.service 2>/dev/null || true
+            [[ -x "${LIB_DIR}/firewall-server.sh" ]] && "${LIB_DIR}/firewall-server.sh" down 2>/dev/null || true
+        fi
+        systemctl stop wg-quick@wg0 2>/dev/null || true
+    fi
+
+    install_dependencies "wg"
+    check_wireguard_kernel
+
+    local wan_if wan_if6 detected_v4 detected_v6
+    wan_if="$(detect_wan_if_v4)"
+    [[ -n "$wan_if" ]] || die "未能检测到默认 IPv4 出口网卡"
+    wan_if6="$(detect_wan_if_v6 || true)"
+    detected_v4="$(detect_public_ipv4 || true)"
+    detected_v6="$(detect_public_ipv6 || true)"
+
+    log_info "检测到出口网卡: ${wan_if}${wan_if6:+ (IPv6: ${wan_if6})}"
+    log_info "检测到公网 IPv4: ${detected_v4:-未知}${detected_v6:+ | IPv6: ${detected_v6}}"
+
+    # Step 1: Public IP / Domain
+    if [[ -z "$public_ip" ]]; then
+        public_ip="$(prompt_input "[1/8] VPS 公网 IP 或域名（将直接写入 Surge endpoint）" "${detected_v4}")"
+    fi
+    [[ -n "$public_ip" ]] || die "公网 IP/域名不能为空"
+
+    # Step 2: WireGuard UDP Port
+    if [[ -z "$wg_port" ]]; then
+        local default_wg_port="51820"
+        if check_port_in_use udp "$default_wg_port"; then
+            default_wg_port="$(pick_random_free_udp_port)"
+        fi
+        wg_port="$(prompt_input "[2/8] WireGuard 监听 UDP 端口（输入 random 随机生成高位端口）" "${default_wg_port}")"
+    fi
+    if [[ "$wg_port" == "random" || "$wg_port" == "rand" ]]; then
+        wg_port="$(pick_random_free_udp_port)"
+        log_info "已自动选择空闲 UDP 端口: ${wg_port}"
+    fi
+    validate_port "$wg_port" || die "无效 UDP 端口: ${wg_port}"
+    if check_port_in_use udp "$wg_port"; then
+        if [[ "$ASSUME_YES" -eq 1 ]]; then
+            wg_port="$(pick_random_free_udp_port)"
+            log_warn "原 UDP 端口已被占用，已自动切换为空闲端口: ${wg_port}"
+        else
+            log_warn "端口 UDP ${wg_port} 当前已被占用！"
+            prompt_yes_no "是否仍坚持使用 UDP ${wg_port}？" "n" || die "请重新选择未占用的 UDP 端口"
+        fi
+    fi
+
+    # Step 3: Tunnel Subnet
+    if [[ -z "$subnet_input" ]]; then
+        subnet_input="$(prompt_input "[3/8] WireGuard 隧道内网网段（如 10.66.66 表示 10.66.66.0/24）" "10.66.66")"
+    fi
+    local wg_subnet_v4
+    wg_subnet_v4="$(normalize_subnet_v4 "$subnet_input")" || die "无效 IPv4 网段: ${subnet_input}（示例: 10.66.66 或 10.66.66.0/24）"
+
+    # Step 4: MTU
+    if [[ -z "$mtu" ]]; then
+        mtu="$(prompt_input "[4/8] WireGuard MTU（推荐 1420 标准高速；如遇 PPPoE/蜂窝卡顿可填 1280）" "1420")"
+    fi
+    validate_mtu_direct "$mtu" || die "MTU 必须在 1280 到 1440 之间"
+
+    # Step 5: DNS
+    if [[ -z "$dns_input" ]]; then
+        if [[ "$ASSUME_YES" -eq 1 ]]; then
+            dns_input="1.1.1.1, 8.8.8.8"
+        else
+            echo -e "${CYAN}[5/8] 请选择客户端隧道 DNS：${NC}"
+            echo "  1) Cloudflare + Google (1.1.1.1, 8.8.8.8) [推荐]"
+            echo "  2) Cloudflare (1.1.1.1, 1.0.0.1)"
+            echo "  3) Google (8.8.8.8, 8.8.4.4)"
+            echo "  4) Quad9 (9.9.9.9, 149.112.112.112)"
+            echo "  5) 自定义 DNS"
+            local dns_choice
+            dns_choice="$(prompt_input "请选择 DNS 编号 [1-5]" "1")"
+            case "$dns_choice" in
+                1) dns_input="1.1.1.1, 8.8.8.8" ;;
+                2) dns_input="1.1.1.1, 1.0.0.1" ;;
+                3) dns_input="8.8.8.8, 8.8.4.4" ;;
+                4) dns_input="9.9.9.9, 149.112.112.112" ;;
+                5) dns_input="$(prompt_input "请输入自定义 DNS（多个用英文逗号分隔）" "1.1.1.1, 8.8.8.8")" ;;
+                *) dns_input="1.1.1.1, 8.8.8.8" ;;
+            esac
+        fi
+    fi
+    [[ -n "$dns_input" ]] || dns_input="1.1.1.1, 8.8.8.8"
+
+    # Step 6: IPv6
+    if [[ -z "$enable_ipv6" ]]; then
+        if [[ -n "$wan_if6" && -n "$detected_v6" ]]; then
+            if prompt_yes_no "[6/8] 检测到本机拥有 IPv6 (${detected_v6})，是否启用 IPv6 隧道支持？" "n"; then
+                enable_ipv6="1"
+            else
+                enable_ipv6="0"
+            fi
+        else
+            enable_ipv6="0"
+        fi
+    fi
+
+    # Step 7: PresharedKey & Keepalive
+    if [[ -z "$use_psk" ]]; then
+        if prompt_yes_no "[7/8] 是否启用 PresharedKey 预共享密钥（增强安全，Surge 原生支持）？" "y"; then
+            use_psk="1"
+        else
+            use_psk="0"
+        fi
+    fi
+
+    if [[ -z "$keepalive" ]]; then
+        if [[ "$ASSUME_YES" -eq 1 ]]; then
+            keepalive="25"
+        else
+            keepalive="$(prompt_input "[7/8] NAT 心跳保活间隔（秒，填 0 关闭，建议 25）" "25")"
+        fi
+    fi
+    validate_keepalive "$keepalive" || die "Keepalive 必须为 0-65535 之间的整数"
+
+    # Step 8: Initial Peer Name
+    if [[ -z "$peer_name" ]]; then
+        peer_name="$(prompt_input "[8/8] 首个客户端名称（仅限字母/数字/_/-）" "surge")"
+    fi
+    validate_peer_name "$peer_name" || die "客户端名称不合法: ${peer_name}"
+
+    # Summary confirmation in step-by-step mode
+    if [[ "$ASSUME_YES" -eq 0 ]]; then
+        echo ""
+        echo -e "${BOLD}${CYAN}──────────── 配置确认清单 ────────────${NC}"
+        echo "  节点模式:     普通 WireGuard 直连 (直连 Surge)"
+        echo "  对外地址:     $(format_host_port "${public_ip}" "${wg_port}") (UDP)"
+        echo "  隧道网段:     ${wg_subnet_v4}.0/24$([[ "$enable_ipv6" -eq 1 ]] && echo " + fd42:42:42::/64")"
+        echo "  MTU:          ${mtu}"
+        echo "  客户端 DNS:   ${dns_input}"
+        echo "  PresharedKey: $([[ "$use_psk" -eq 1 ]] && echo "启用" || echo "禁用")"
+        echo "  Keepalive:    ${keepalive}s"
+        echo "  首个客户端:   ${peer_name}"
+        echo -e "${BOLD}${CYAN}──────────────────────────────────────${NC}"
+        if ! prompt_yes_no "确认按以上参数开始安装？" "y"; then
+            ASSUME_YES="$prev_assume_yes"
+            log_info "已取消安装。"
+            return 0
+        fi
+    fi
+
+    mkdir -p "$CONF_DIR" "$CLIENTS_DIR" "$LIB_DIR" "$WG_CONF_DIR"
+    chmod 0700 "$CONF_DIR" "$CLIENTS_DIR" "$WG_CONF_DIR"
+
+    install_self_cli
+    configure_sysctl "$enable_ipv6"
+
+    umask 077
+    local srv_priv srv_pub
+    srv_priv="$(wg genkey)"
+    srv_pub="$(printf '%s' "$srv_priv" | wg pubkey)"
+
+    local wg_if="wg0"
+    local wg_subnet_v6="fd42:42:42"
+    local direct_ep
+    direct_ep="$(format_host_port "${public_ip}" "${wg_port}")"
+
+    cat > "$SERVER_ENV" <<EOF
+ROLE="server"
+SERVER_MODE="direct"
+WAN_IF="${wan_if}"
+WAN_IF6="${wan_if6}"
+PUBLIC_IP="${public_ip}"
+PUBLIC_IPV6="${detected_v6}"
+WG_IF="${wg_if}"
+WG_PORT="${wg_port}"
+WG_MTU="${mtu}"
+WG_DNS="${dns_input}"
+WG_KEEPALIVE="${keepalive}"
+USE_PSK="${use_psk}"
+WG_SUBNET_V4="${wg_subnet_v4}"
+WG_SUBNET_V6="${wg_subnet_v6}"
+SERVER_PUBLIC_KEY="${srv_pub}"
+ENABLE_IPV6="${enable_ipv6}"
+SURGE_ENDPOINT_HINT="${direct_ep}"
+EOF
+    chmod 0600 "$SERVER_ENV"
+
+    write_wg_firewall_script
+
+    local wg_addr="${wg_subnet_v4}.1/24"
+    [[ "$enable_ipv6" -eq 1 ]] && wg_addr="${wg_addr}, ${wg_subnet_v6}::1/64"
+
+    cat > "${WG_CONF_DIR}/${wg_if}.conf" <<EOF
+[Interface]
+Address = ${wg_addr}
+ListenPort = ${wg_port}
+PrivateKey = ${srv_priv}
+MTU = ${mtu}
+PostUp = ${LIB_DIR}/firewall-wg.sh up
+PostDown = ${LIB_DIR}/firewall-wg.sh down
+EOF
+    chmod 0600 "${WG_CONF_DIR}/${wg_if}.conf"
+
+    # Open UDP port on UFW / firewalld if active
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi "Status: active"; then
+        log_info "检测到 UFW 处于开启状态，放行 UDP ${wg_port}..."
+        ufw allow "${wg_port}/udp" >/dev/null 2>&1 || true
+    fi
+    if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+        log_info "检测到 firewalld 处于开启状态，放行 UDP ${wg_port}..."
+        firewall-cmd --permanent --add-port="${wg_port}/udp" >/dev/null 2>&1 || true
+        firewall-cmd --reload >/dev/null 2>&1 || true
+    fi
+
+    systemctl daemon-reload
+    systemctl enable --now "wg-quick@${wg_if}.service"
+    sleep 1
+    systemctl is-active --quiet "wg-quick@${wg_if}.service" || die "wg-quick@${wg_if} 启动失败，请检查: journalctl -u wg-quick@${wg_if} -e"
+
+    # Clean old client records on fresh deploy & create initial peer
+    rm -rf "${CLIENTS_DIR:?}"/* 2>/dev/null || true
+    cmd_add_peer "$peer_name"
+
+    ASSUME_YES="$prev_assume_yes"
+
+    echo -e "${BOLD}${GREEN}============================================================${NC}"
+    echo -e "${BOLD}${GREEN}  普通 WireGuard 直连节点部署成功！${NC}"
+    echo -e "${BOLD}${GREEN}============================================================${NC}"
+    echo -e "${YELLOW}【第 1 步】请在你的 VPS 云商安全组/防火墙放行：${NC}"
+    echo -e "  入站协议: ${BOLD}UDP${NC}  端口: ${BOLD}${wg_port}${NC}"
+    echo ""
+    echo -e "${YELLOW}【第 2 步】将上方 Surge 配置直接粘贴进 Surge（macOS / iOS）即可直连使用！${NC}"
+    echo -e "  节点地址已自动填好: ${BOLD}${direct_ep}${NC}"
+    echo -e "${YELLOW}日常管理：${NC}随时输入 ${BOLD}wg-tcp${NC} 即可增删客户端、查看 Surge 配置/二维码或检查状态。"
 }
 
 # ------------------------------------------------------------------------------
@@ -814,7 +1190,9 @@ cmd_deploy_server() {
     echo -e "${BOLD}${CYAN}============================================================${NC}"
 
     if [[ -f "$SERVER_ENV" ]]; then
-        if ! prompt_yes_no "检测到本机已部署过服务端，继续将覆盖现有配置，确认覆盖？" "n"; then
+        if [[ "$ASSUME_YES" -eq 1 ]]; then
+            log_warn "检测到本机已部署过服务端，非交互模式下将自动覆盖现有配置..."
+        elif ! prompt_yes_no "检测到本机已部署过服务端，继续将覆盖现有配置，确认覆盖？" "n"; then
             log_info "已取消。"
             return 0
         fi
@@ -905,6 +1283,7 @@ cmd_deploy_server() {
     # Persist server environment
     cat > "$SERVER_ENV" <<EOF
 ROLE="server"
+SERVER_MODE="phantun"
 WAN_IF="${wan_if}"
 WAN_IF6="${wan_if6}"
 PUBLIC_IP="${public_ip}"
@@ -912,6 +1291,9 @@ PUBLIC_IPV6="${detected_v6}"
 WG_IF="${wg_if}"
 WG_PORT="${wg_port}"
 WG_MTU="${mtu}"
+WG_DNS="1.1.1.1, 8.8.8.8"
+WG_KEEPALIVE="25"
+USE_PSK="1"
 WG_SUBNET_V4="${wg_subnet_v4}"
 WG_SUBNET_V6="${wg_subnet_v6}"
 SERVER_PUBLIC_KEY="${srv_pub}"
@@ -989,8 +1371,8 @@ EOF
     systemctl is-active --quiet "wg-quick@${wg_if}.service" || die "wg-quick@${wg_if} 启动失败，请检查: journalctl -u wg-quick@${wg_if} -e"
     systemctl is-active --quiet phantun-server.service || die "phantun-server 启动失败，请检查: journalctl -u phantun-server -e"
 
-    # Create initial peer
-    rm -rf "${CLIENTS_DIR:?}/${peer_name}" 2>/dev/null || true
+    # Clean old client records on fresh deploy & create initial peer
+    rm -rf "${CLIENTS_DIR:?}"/* 2>/dev/null || true
     cmd_add_peer "$peer_name"
 
     local raw_base="https://raw.githubusercontent.com/${REPO_SLUG}/main"
@@ -1180,23 +1562,32 @@ cmd_status() {
     if [[ -f "$SERVER_ENV" ]]; then
         # shellcheck disable=SC1090
         source "$SERVER_ENV"
+        local mode="${SERVER_MODE:-phantun}"
         echo ""
-        echo -e "${BOLD}[服务端模式]${NC} TCP 伪装端口: ${PHANTUN_TCP_PORT} -> WireGuard UDP: ${WG_PORT} (MTU: ${WG_MTU})"
-        printf "  wg-quick@%s:    %s\n" "$WG_IF" "$(systemctl is-active "wg-quick@${WG_IF}" 2>/dev/null || echo inactive)"
-        printf "  phantun-server: %s\n" "$(systemctl is-active phantun-server 2>/dev/null || echo inactive)"
-        echo ""
-        echo -e "${BOLD}--- WireGuard 状态 ---${NC}"
-        wg show "$WG_IF" 2>/dev/null || echo "  (未运行)"
-        echo ""
-        echo -e "${BOLD}--- Phantun Server 最近日志 ---${NC}"
-        journalctl -u phantun-server -n 10 --no-pager 2>/dev/null || true
+        if [[ "$mode" == "direct" ]]; then
+            echo -e "${BOLD}[普通 WireGuard 直连模式]${NC} 对外 UDP: $(format_host_port "${PUBLIC_IP}" "${WG_PORT}") | MTU: ${WG_MTU} | DNS: ${WG_DNS:-1.1.1.1, 8.8.8.8}"
+            printf "  wg-quick@%s:    %s\n" "$WG_IF" "$(systemctl is-active "wg-quick@${WG_IF}" 2>/dev/null || echo inactive)"
+            echo ""
+            echo -e "${BOLD}--- WireGuard 状态 ---${NC}"
+            wg show "$WG_IF" 2>/dev/null || echo "  (未运行)"
+        else
+            echo -e "${BOLD}[WireGuard + Phantun 服务端模式]${NC} TCP 伪装端口: ${PHANTUN_TCP_PORT} -> WireGuard UDP: ${WG_PORT} (MTU: ${WG_MTU})"
+            printf "  wg-quick@%s:    %s\n" "$WG_IF" "$(systemctl is-active "wg-quick@${WG_IF}" 2>/dev/null || echo inactive)"
+            printf "  phantun-server: %s\n" "$(systemctl is-active phantun-server 2>/dev/null || echo inactive)"
+            echo ""
+            echo -e "${BOLD}--- WireGuard 状态 ---${NC}"
+            wg show "$WG_IF" 2>/dev/null || echo "  (未运行)"
+            echo ""
+            echo -e "${BOLD}--- Phantun Server 最近日志 ---${NC}"
+            journalctl -u phantun-server -n 10 --no-pager 2>/dev/null || true
+        fi
     fi
 
     if [[ -f "$CLIENT_ENV" ]]; then
         # shellcheck disable=SC1090
         source "$CLIENT_ENV"
         echo ""
-        echo -e "${BOLD}[入口端模式]${NC} 本地 UDP: ${LOCAL_BIND} -> 远端 TCP: ${REMOTE_ADDR}"
+        echo -e "${BOLD}[Phantun 入口端模式]${NC} 本地 UDP: ${LOCAL_BIND} -> 远端 TCP: ${REMOTE_ADDR}"
         printf "  phantun-client: %s\n" "$(systemctl is-active phantun-client 2>/dev/null || echo inactive)"
         echo ""
         echo -e "${BOLD}--- Phantun Client 最近日志 ---${NC}"
@@ -1210,6 +1601,10 @@ cmd_status() {
 
 cmd_update() {
     require_root
+    if [[ ! -x /usr/local/bin/phantun_server && ! -x /usr/local/bin/phantun_client ]]; then
+        log_warn "本机当前仅运行普通 WireGuard 或尚未安装 Phantun，无需更新 Phantun。"
+        return 0
+    fi
     local srv_was_active=0 cli_was_active=0
     systemctl is-active --quiet phantun-server 2>/dev/null && srv_was_active=1
     systemctl is-active --quiet phantun-client 2>/dev/null && cli_was_active=1
@@ -1262,10 +1657,11 @@ cmd_uninstall() {
 # ------------------------------------------------------------------------------
 show_help() {
     cat <<EOF
-WireGuard-TCP (WireGuard + Phantun) 一键部署与管理工具 v${SCRIPT_VERSION}
+WireGuard-TCP (普通 WireGuard 直连 + Phantun 伪装 TCP) 一键部署与管理工具 v${SCRIPT_VERSION}
 
 用法:
   wg-tcp                              打开交互式菜单
+  wg-tcp wg [选项]                    部署普通 WireGuard 直连节点 (支持一键 -y 或逐步交互)
   wg-tcp server [选项]                部署海外 VPS 服务端 (WireGuard + Phantun Server)
   wg-tcp client [选项]                部署入口端/中转机 (Phantun Client)
   wg-tcp add-peer [名称]              新增客户端并输出 Surge/WireGuard 配置
@@ -1276,7 +1672,19 @@ WireGuard-TCP (WireGuard + Phantun) 一键部署与管理工具 v${SCRIPT_VERSIO
   wg-tcp update                       更新 Phantun 到最新版
   wg-tcp uninstall                    彻底卸载
 
-server 选项:
+wg / wireguard 选项 (普通 WireGuard 直连 Surge):
+  -p, --port <PORT>      WireGuard 监听 UDP 端口 (默认 51820，填 random 随机端口)
+  --subnet <A.B.C>       内网隧道网段 (默认 10.66.66 表示 10.66.66.0/24)
+  --mtu <MTU>            WireGuard MTU, 1280-1440 (默认 1420)
+  --dns <DNS>            客户端 DNS (默认 "1.1.1.1, 8.8.8.8")
+  --ipv6 / --no-ipv6     启用或禁用 IPv6 隧道
+  --psk / --no-psk       启用或禁用 PresharedKey (默认启用)
+  --keepalive <SEC>      心跳保活秒数 (默认 25，填 0 关闭)
+  --peer <NAME>          初始客户端名称 (默认 surge)
+  --public-ip <IP/HOST>  VPS 公网 IP 或域名
+  -y, --yes, --quick     一键极速模式（全部自动使用默认推荐配置）
+
+server 选项 (WireGuard + Phantun Fake-TCP 服务端):
   --tcp-port <PORT>      Phantun 对外 TCP 端口 (默认 4567)
   --wg-port <PORT>       WireGuard 内部 UDP 端口 (默认 51820)
   --mtu <MTU>            WireGuard MTU, 1280-1428 (默认 1280)
@@ -1286,7 +1694,7 @@ server 选项:
   --public-ip <IP/HOST>  VPS 公网 IP 或域名
   -y, --yes              非交互模式（全部使用默认值）
 
-client 选项:
+client 选项 (Phantun Fake-TCP 入口端):
   -r, --remote <HOST:PORT>  海外 VPS Phantun Server 地址与 TCP 端口 (必填)
   -l, --local <IP:PORT>     本地监听 UDP 地址与端口 (默认 0.0.0.0:51820)
   -4, --ipv4-only           仅使用 IPv4 连接服务端 (默认)
@@ -1300,16 +1708,27 @@ interactive_menu() {
     while true; do
         echo ""
         echo -e "${BOLD}${CYAN}╔══════════════════════════════════════════════════════════╗${NC}"
-        echo -e "${BOLD}${CYAN}║   WireGuard-TCP (WireGuard + Phantun) 一键部署工具 v${SCRIPT_VERSION} ║${NC}"
+        echo -e "${BOLD}${CYAN}║   WireGuard-TCP (直连 WG / Phantun TCP) 管理工具 v${SCRIPT_VERSION}  ║${NC}"
         echo -e "${BOLD}${CYAN}╚══════════════════════════════════════════════════════════╝${NC}"
 
         local srv_status="${YELLOW}未部署${NC}"
         local cli_status="${YELLOW}未部署${NC}"
         if [[ -f "$SERVER_ENV" ]]; then
-            if systemctl is-active --quiet phantun-server 2>/dev/null; then
-                srv_status="${GREEN}运行中${NC}"
+            local cur_mode="" cur_if="wg0"
+            cur_mode="$(grep -E '^SERVER_MODE=' "$SERVER_ENV" 2>/dev/null | cut -d= -f2 | tr -d '"' || echo "phantun")"
+            cur_if="$(grep -E '^WG_IF=' "$SERVER_ENV" 2>/dev/null | cut -d= -f2 | tr -d '"' || echo "wg0")"
+            if [[ "$cur_mode" == "direct" ]]; then
+                if systemctl is-active --quiet "wg-quick@${cur_if}" 2>/dev/null; then
+                    srv_status="${GREEN}直连 WireGuard 运行中${NC}"
+                else
+                    srv_status="${RED}直连 WireGuard 已停止${NC}"
+                fi
             else
-                srv_status="${RED}已停止${NC}"
+                if systemctl is-active --quiet phantun-server 2>/dev/null && systemctl is-active --quiet "wg-quick@${cur_if}" 2>/dev/null; then
+                    srv_status="${GREEN}WG+Phantun 运行中${NC}"
+                else
+                    srv_status="${RED}WG+Phantun 已停止${NC}"
+                fi
             fi
         fi
         if [[ -f "$CLIENT_ENV" ]]; then
@@ -1319,40 +1738,55 @@ interactive_menu() {
                 cli_status="${RED}已停止${NC}"
             fi
         fi
-        echo -e "  服务端 (VPS): ${srv_status}    |    入口端 (中转/Linux): ${cli_status}"
+        echo -e "  服务端: ${srv_status}   |   Phantun 入口端: ${cli_status}"
         echo ""
-        echo "  1) 部署海外 VPS 服务端 (WireGuard + Phantun Server)"
-        echo "  2) 部署入口端 / 中转机 (Phantun Client)"
-        echo "  ────────────────────────────────────────────"
-        echo "  3) 查看 Surge 配置 (及 WireGuard 配置)"
-        echo "  4) 新增客户端 (Peer)"
-        echo "  5) 删除客户端 (Peer)"
-        echo "  6) 查看客户端列表与实时连接"
-        echo "  ────────────────────────────────────────────"
-        echo "  7) 查看运行状态与日志"
-        echo "  8) 更新 Phantun 到最新版"
-        echo "  9) 彻底卸载"
+        echo -e "  ${BOLD}── 普通 WireGuard 直连（VPS 直接连 Surge）──${NC}"
+        echo "  1) 一键极速搭建：普通 WireGuard 节点（全程自动默认）"
+        echo "  2) 逐步自定义搭建：普通 WireGuard 节点（自选端口/DNS/MTU/IPv6 等）"
+        echo ""
+        echo -e "  ${BOLD}── WireGuard + Phantun（UDP 伪装 TCP，突破 UDP 限速/封锁）──${NC}"
+        echo "  3) 部署海外 VPS 服务端 (WireGuard + Phantun Server)"
+        echo "  4) 部署入口端 / 中转机 (Phantun Client)"
+        echo ""
+        echo -e "  ${BOLD}── 客户端与日常管理 ──${NC}"
+        echo "  5) 查看 Surge 配置 (及 WireGuard 配置 / 二维码)"
+        echo "  6) 新增客户端 (Peer)"
+        echo "  7) 删除客户端 (Peer)"
+        echo "  8) 查看客户端列表与实时连接"
+        echo "  9) 查看运行状态与日志"
+        echo "  10) 更新 Phantun 到最新版"
+        echo "  11) 彻底卸载"
         echo "  0) 退出"
         echo ""
 
         local choice
-        choice="$(prompt_input "请选择操作 [0-9]" "1")"
+        choice="$(prompt_input "请选择操作 [0-11]" "1")"
         echo ""
         case "$choice" in
-            1) cmd_deploy_server ;;
-            2) cmd_deploy_client ;;
-            3)
+            1)
+                if [[ -f "$SERVER_ENV" ]]; then
+                    if ! prompt_yes_no "检测到本机已部署过服务端，继续将覆盖现有配置，确认覆盖？" "n"; then
+                        log_info "已取消。"
+                        continue
+                    fi
+                fi
+                cmd_deploy_wg --yes
+                ;;
+            2) cmd_deploy_wg ;;
+            3) cmd_deploy_server ;;
+            4) cmd_deploy_client ;;
+            5)
                 local p_name ep
                 p_name="$(prompt_input "请输入客户端名称（回车默认第一个）" "")"
                 ep="$(prompt_input "如需临时替换 endpoint 请填写（回车保持原样）" "")"
                 cmd_show_surge "$p_name" "$ep"
                 ;;
-            4) cmd_add_peer ;;
-            5) cmd_remove_peer ;;
-            6) cmd_list_peers ;;
-            7) cmd_status ;;
-            8) cmd_update ;;
-            9) cmd_uninstall; exit 0 ;;
+            6) cmd_add_peer ;;
+            7) cmd_remove_peer ;;
+            8) cmd_list_peers ;;
+            9) cmd_status ;;
+            10) cmd_update ;;
+            11) cmd_uninstall; exit 0 ;;
             0) exit 0 ;;
             *) log_warn "无效选项: ${choice}" ;;
         esac
@@ -1368,17 +1802,18 @@ main() {
     shift
 
     case "$cmd" in
-        server)       cmd_deploy_server "$@" ;;
-        client)       cmd_deploy_client "$@" ;;
-        add-peer)     cmd_add_peer "$@" ;;
-        remove-peer)  cmd_remove_peer "$@" ;;
-        list-peers)   cmd_list_peers "$@" ;;
-        show-surge)   cmd_show_surge "$@" ;;
-        status)       cmd_status "$@" ;;
-        update)       cmd_update "$@" ;;
-        uninstall)    cmd_uninstall "$@" ;;
-        -h|--help|help) show_help ;;
-        *)            die "未知命令: ${cmd}（运行 wg-tcp --help 查看帮助）" ;;
+        wg|wireguard|direct) cmd_deploy_wg "$@" ;;
+        server)              cmd_deploy_server "$@" ;;
+        client)              cmd_deploy_client "$@" ;;
+        add-peer)            cmd_add_peer "$@" ;;
+        remove-peer)         cmd_remove_peer "$@" ;;
+        list-peers)          cmd_list_peers "$@" ;;
+        show-surge)          cmd_show_surge "$@" ;;
+        status)              cmd_status "$@" ;;
+        update)              cmd_update "$@" ;;
+        uninstall)           cmd_uninstall "$@" ;;
+        -h|--help|help)      show_help ;;
+        *)                   die "未知命令: ${cmd}（运行 wg-tcp --help 查看帮助）" ;;
     esac
 }
 
